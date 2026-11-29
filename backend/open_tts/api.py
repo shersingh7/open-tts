@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import queue
-import threading
 import time
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator, List, Optional, Sequence
+from typing import List, Optional, Sequence
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import Response
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 
@@ -24,12 +22,12 @@ from .config import (
     AudioFormat,
 )
 from .coordinator import coordinator
-from .runtime import ModelRuntime, FrameQueue, await_job, check_job, set_job_phase
+from .runtime import ModelRuntime, await_job
 from .config import (MAX_BODY_BYTES, MAX_TEXT_LENGTH, MAX_BATCH_TEXTS, MAX_BATCH_TOTAL_CHARS,
                      MAX_INSTRUCT_CHARS, MAX_FRAME_BYTES, GENERATION_PROFILES, STREAM_MAX_EMIT_SECONDS)
-from .protocol import unpack_frames
+from .streaming import framed_response
 from .errors import ErrorCode, http_exception
-from .protocol import pack_frame, terminal_frame, validate_batch, validate_text, parse_audio_format
+from .protocol import validate_batch, validate_text, parse_audio_format
 from .registry import MODEL_REGISTRY, voice_label
 from .security import AuthAndRateLimitMiddleware, RateLimiter, build_cors_origins, get_or_create_token
 
@@ -222,113 +220,17 @@ def register_routes(app: FastAPI) -> None:
         return {"success": True, **result}
 
     def _framed_stream(req: Request, model_id: str, texts: List[str], request, extra_headers: dict):
-        q = FrameQueue(STREAM_QUEUE_MAX)
-        cancelled = threading.Event()
-        runtime = app.state.runtime
-
-        def offer(item):
-            while not cancelled.is_set():
-                check_job()
-                try:
-                    q.put(item, timeout=0.1)
-                    set_job_phase("active")
-                    return True
-                except queue.Full:
-                    set_job_phase("backpressure")
-                    continue
-            return False
-
-        def worker(job_cancel):
-            gen = coordinator.stream_batch_frames(
+        def produce(cancel_check):
+            return coordinator.stream_batch_frames(
                 model_id, texts, request.voice, request.speed, language=request.language,
-                instruct=request.instruct, cancel_check=lambda: cancelled.is_set() or job_cancel.is_set(),
-                protocol_version=request.protocol_version)
-            try:
-                for frame in gen:
-                    if not offer(frame):
-                        break
-            finally:
-                gen.close()
+                instruct=request.instruct, cancel_check=cancel_check, protocol_version=request.protocol_version)
 
-        job = runtime.submit(worker, size=sum(len(t.encode("utf-8")) for t in texts))
-
-        async def response():
-            sequence = 0
-            started = time.monotonic()
-            last_frame = started
-            last_keepalive = started
-            failed = False
-
-            def wire(frame):
-                nonlocal sequence
-                if request.protocol_version == 1:
-                    return frame
-                parsed, remaining = unpack_frames(frame)
-                if remaining or len(parsed) != 1:
-                    raise ValueError("Invalid internal frame")
-                header, audio = parsed[0]
-                header.update(protocol_version=2, sequence=sequence)
-                sequence += 1
-                return pack_frame(header, audio)
-
-            def error_frame(exc):
-                detail = exc.detail if isinstance(exc, HTTPException) else {}
-                if not isinstance(detail, dict):
-                    detail = {}
-                return pack_frame({"error": detail.get("message", "Generation failed"),
-                                   "code": detail.get("code", ErrorCode.GENERATION_FAILED.value),
-                                   "outcome": "failed"})
-
-            try:
-                while True:
-                    if await req.is_disconnected():
-                        cancelled.set()
-                        return
-                    try:
-                        frame = q.get_nowait()
-                    except queue.Empty:
-                        if job.future.done():
-                            try:
-                                job.future.result()
-                            except Exception as exc:
-                                failed = True
-                                yield wire(error_frame(exc))
-                            break
-                        now = time.monotonic()
-                        if now - last_frame > max(GEN_TIMEOUT, STREAM_FRAME_TIMEOUT):
-                            failed = True
-                            job.cancel.set()
-                            yield wire(pack_frame({"error": "Stream timed out waiting for audio",
-                                                   "code": ErrorCode.STREAM_TIMEOUT.value, "outcome": "failed"}))
-                            break
-                        if now - last_keepalive >= STREAM_HEARTBEAT_SECONDS:
-                            yield wire(pack_frame({"keepalive": True}))
-                            resumed = time.monotonic()
-                            last_frame += resumed - now
-                            last_keepalive = resumed
-                        await asyncio.sleep(0.02)
-                        continue
-                    parsed, _ = unpack_frames(frame)
-                    failed = bool(parsed[0][0].get("error"))
-                    yield wire(frame)
-                    last_frame = time.monotonic()  # consumer backpressure is not inference idle
-                    if failed:
-                        break
-                if not failed and not cancelled.is_set():
-                    done = {"done": True}
-                    if request.protocol_version == 2:
-                        done.update(outcome="completed", stream_seconds=time.monotonic()-started,
-                                    queue_peak_bytes=q.peak_bytes, queue_wait_seconds=max(0,job.started-job.accepted))
-                    yield wire(pack_frame(done))
-            finally:
-                cancelled.set()
-                job.cancel.set()
-
-        from starlette.background import BackgroundTask
-        return StreamingResponse(response(), media_type="application/octet-stream",
-            background=BackgroundTask(job.cancel.set), headers={
-                "X-TTS-Model": model_id, "X-TTS-Protocol-Version": str(request.protocol_version),
-                "Cache-Control": "no-store", **extra_headers})
+        return framed_response(
+            req, app.state.runtime, produce, size=sum(len(text.encode("utf-8")) for text in texts),
+            version=request.protocol_version, queue_limit=STREAM_QUEUE_MAX,
+            heartbeat_seconds=STREAM_HEARTBEAT_SECONDS, idle_timeout=max(GEN_TIMEOUT, STREAM_FRAME_TIMEOUT),
+            headers={"X-TTS-Model": model_id, "X-TTS-Protocol-Version": str(request.protocol_version),
+                     "Cache-Control": "no-store", **extra_headers})
 
     @app.post("/v1/synthesize")
     async def synthesize(request: SynthesizeRequest, req: Request):

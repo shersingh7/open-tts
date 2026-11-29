@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — backend transport
+
+- Model completion and incoming stream frames now wake the HTTP event loop directly. Frame and byte limits, cooperative cancellation, inference deadlines, and heartbeat frames remain in place. Both protocol versions keep the same wire format.
+- The relay reads each producer header once. Legacy frames pass through unchanged; v2 adds sequencing without copying the audio into intermediate decode buffers.
+- `backend/venv/bin/python scripts/bench-stream-relay.py` reports p50/p95 owner-to-response handoff on deterministic packet contents with a paced producer. It does not load a model, start a server, or measure speech speed.
+
 ## 4.1.0 — 2026-09-25 (UI redesign)
 
 ### Popup — rebuilt from scratch
