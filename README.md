@@ -280,6 +280,8 @@ npm run package:extension
 git diff --check
 ```
 
+To measure backend **handoff latency** without MLX inference or a live server, run `env -u PYTHONPATH backend/venv/bin/python scripts/bench-stream-relay.py`. It drives the streaming route with paced fixture packets, verifies their bytes and ordering, and reports the delay from the producer yielding a packet to the HTTP response iterator yielding it. It does not measure time to first audible speech, network transit, or model throughput.
+
 The offline suite loads the real extension scripts with controlled Chrome/Web Audio/fetch substitutes and the real Python coordinator with fake model adapters. It includes a 2,000-frame simulated playback soak, cancellation interleavings, strict framing, text preservation and synthetic DSP tests. It is not a real-model latency benchmark or a listening verdict.
 
 See [progressive implementation plan](docs/plans/2026-09-15-progressive-long-form-tts.md) and [verification report](docs/reports/progressive-long-form-verification.md). Version 4.0.0 is a source/package candidate, not an automatically installed release. Reload the unpacked extension and restart the matching backend **only when existing audio work is idle and after authorizing that operation**. No model or lifecycle tests should interrupt another audio job.
@@ -289,6 +291,9 @@ See [progressive implementation plan](docs/plans/2026-09-15-progressive-long-for
 ```
 backend/
   server.py           # FastAPI server (multi-model, lazy loading, streaming)
+  open_tts/runtime.py   # Model owner, admission, cancellation and bounded frame queue
+  open_tts/streaming.py # Wake-driven HTTP relay, keepalives and deadlines
+  open_tts/protocol.py  # Wire framing and request validation
   native_host.py      # Native messaging host for extension (start/stop/status)
   requirements.txt    # Python dependencies
   setup.sh            # Setup script (Kokoro default; optional models via flags)

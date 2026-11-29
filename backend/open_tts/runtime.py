@@ -132,17 +132,45 @@ class ModelRuntime:
         return not (thread and thread.is_alive())
 
 
+DISCONNECT_PROBE_SECONDS = 0.20  # ASGI disconnect fallback, not a delivery timer
+
+
+class LoopSignal:
+    """Wake one asyncio consumer from the native owner without another thread."""
+
+    def __init__(self):
+        self.loop = asyncio.get_running_loop()
+        self.event = asyncio.Event()
+
+    def notify(self, _future=None):
+        try:
+            self.loop.call_soon_threadsafe(self.event.set)
+        except RuntimeError:
+            # A disconnected caller may disappear before a native call returns.
+            if not self.loop.is_closed():
+                raise
+
+    async def wait(self, timeout):
+        try:
+            await asyncio.wait_for(self.event.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass  # The caller checks its own absolute deadlines.
+
+
 async def await_job(job, request=None, timeout=None):
-    started = time.monotonic()
+    deadline = None if timeout is None else time.monotonic() + timeout
+    ready = LoopSignal()
+    job.future.add_done_callback(ready.notify)
     try:
         while not job.future.done():
             if request is not None and await request.is_disconnected():
-                job.cancel.set()
                 raise http_exception(499, ErrorCode.STREAM_CANCELLED, "Client disconnected")
-            if timeout is not None and time.monotonic() - started > timeout:
-                job.cancel.set()
+            wait = None if deadline is None else deadline - time.monotonic()
+            if wait is not None and wait <= 0:
                 raise http_exception(504, ErrorCode.GENERATION_TIMEOUT, "Request deadline exceeded; cancellation pending")
-            await asyncio.sleep(0.02)
+            if request is not None:
+                wait = min(DISCONNECT_PROBE_SECONDS, wait) if wait is not None else DISCONNECT_PROBE_SECONDS
+            await ready.wait(wait)
         return job.future.result()
     finally:
         if not job.future.done():
@@ -151,11 +179,12 @@ async def await_job(job, request=None, timeout=None):
 
 class FrameQueue(queue.Queue):
     """Both byte and item bounded, compatible with Queue's timed get/put."""
-    def __init__(self, maxsize, max_bytes=STREAM_QUEUE_BYTES):
+    def __init__(self, maxsize, max_bytes=STREAM_QUEUE_BYTES, *, on_readable=None):
         super().__init__(maxsize=maxsize)
         self.max_bytes = max_bytes
         self.bytes = 0
         self.peak_bytes = 0
+        self._on_readable = on_readable
 
     @staticmethod
     def size(item):
@@ -174,11 +203,14 @@ class FrameQueue(queue.Queue):
                 if remaining is not None and remaining <= 0:
                     raise queue.Full
                 self.not_full.wait(remaining)
+            was_empty = not self._qsize()
             self._put(item)
             self.bytes += size
             self.peak_bytes = max(self.peak_bytes, self.bytes)
             self.unfinished_tasks += 1
             self.not_empty.notify()
+        if was_empty and self._on_readable is not None:
+            self._on_readable()
 
     def _get(self):
         item = super()._get()
